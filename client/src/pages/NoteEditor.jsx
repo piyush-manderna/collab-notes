@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import * as Y from 'yjs';
 import {
@@ -15,6 +15,9 @@ import ShareModal from '../components/ShareModal.jsx';
 import VersionHistory from '../components/VersionHistory.jsx';
 import NotesSidebar from '../components/NotesSidebar.jsx';
 import Logo from '../components/Logo.jsx';
+
+// Safety net: how often an open note re-checks the user's role (viewer / editor / revoked).
+const ROLE_CHECK_INTERVAL_MS = 8000;
 
 /**
  * Collaborative note page.
@@ -63,9 +66,32 @@ export default function NoteEditor() {
     }
   }, [id]);
 
+  const [roleNotice, setRoleNotice] = useState('');
+  const lastRefreshAt = useRef(0);
+  const refreshInFlight = useRef(false);
+  const currentRoleRef = useRef(null);
+
+  useEffect(() => {
+    currentRoleRef.current = note?.role ?? null;
+  }, [note?.role]);
+
   const refreshNoteMetadata = useCallback(async () => {
+    // Several triggers can fire together (socket close, re-auth, poll, tab focus):
+    // run at most one request at a time and not more than once per second.
+    const now = Date.now();
+    if (refreshInFlight.current || now - lastRefreshAt.current < 1000) return;
+    lastRefreshAt.current = now;
+    refreshInFlight.current = true;
+
     try {
       const data = await fetchNote(id);
+
+      const previousRole = currentRoleRef.current;
+      if (previousRole && previousRole !== data.note.role) {
+        setRoleNotice(`Your access was changed to ${data.note.role}.`);
+        setTimeout(() => setRoleNotice(''), 6000);
+      }
+
       setNote((prev) => {
         if (
           prev &&
@@ -78,7 +104,15 @@ export default function NoteEditor() {
         return data.note;
       });
     } catch (err) {
-      setError(getApiErrorMessage(err, 'Unable to load note'));
+      const status = err?.response?.status;
+      if (status === 403 || status === 404) {
+        // Access was revoked (or the note was deleted): stop collaborating.
+        setNote(null);
+        setError(getApiErrorMessage(err, 'You no longer have access to this note'));
+      }
+      // Any other failure (network blip, server waking up) keeps the current view.
+    } finally {
+      refreshInFlight.current = false;
     }
   }, [id]);
 
@@ -120,6 +154,7 @@ export default function NoteEditor() {
       }, 3000);
     };
 
+    let disposed = false;
     const ydoc = new Y.Doc();
 
     // Configure resilient reconnect backoff (unlimited attempts, capped at 8s)
@@ -156,10 +191,14 @@ export default function NoteEditor() {
           clearWsSlow();
         }
       },
-      onClose({ event }) {
-        if (event?.code === 4003) {
-          refreshNoteMetadata();
-        }
+      onAuthenticated() {
+        // The server just (re)checked our permissions; make sure the UI matches.
+        if (!disposed) refreshNoteMetadata();
+      },
+      onClose() {
+        // Any close (not only code 4003) is a cue to re-check our role,
+        // instead of waiting for a page reload.
+        if (!disposed) refreshNoteMetadata();
       },
       onAuthenticationFailed({ reason }) {
         clearWsSlow();
@@ -172,6 +211,7 @@ export default function NoteEditor() {
     setCollab({ ydoc, provider });
 
     return () => {
+      disposed = true;
       clearWsSlow();
       provider.destroy();
       socket.destroy();
@@ -179,6 +219,28 @@ export default function NoteEditor() {
       setCollab(null);
     };
   }, [noteId, noteRole, token, currentUser, refreshNoteMetadata]);
+
+  // Safety net: while the tab is visible, re-check our role every few seconds and
+  // whenever the tab regains focus, in case the socket event never reaches the browser.
+  useEffect(() => {
+    if (!noteId) return undefined;
+
+    const check = () => {
+      if (document.visibilityState === 'visible') {
+        refreshNoteMetadata();
+      }
+    };
+
+    const timer = setInterval(check, ROLE_CHECK_INTERVAL_MS);
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', check);
+
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [noteId, refreshNoteMetadata]);
 
   async function handleSaveVersion() {
     if (!note || savingSnapshot) return;
@@ -310,6 +372,12 @@ export default function NoteEditor() {
           {connectionStatus === 'disconnected' && !collabError && (
             <div className="reconnect-banner" role="status">
               Connection lost. Reconnecting automatically &mdash; your local edits will sync once reconnected.
+            </div>
+          )}
+
+          {roleNotice && (
+            <div className="alert-success" role="status">
+              {roleNotice}
             </div>
           )}
 

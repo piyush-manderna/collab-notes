@@ -158,14 +158,21 @@ export function getLiveDocument(noteId) {
  */
 export function disconnectNoteUser(noteId, userId) {
   const doc = hocuspocus.documents.get(String(noteId));
-  if (!doc) return;
+  if (!doc) {
+    console.log(`[disconnectNoteUser] note ${noteId}, user ${userId}: no live document`);
+    return;
+  }
 
   const targetUserId = Number(userId);
+  let closed = 0;
   for (const conn of doc.getConnections()) {
-    if (conn.context?.user?.id === targetUserId) {
+    // Compare as numbers: the id stored in the JWT may be a number or a numeric string.
+    if (Number(conn.context?.user?.id) === targetUserId) {
       conn.close({ code: 4003, reason: 'Access updated' });
+      closed += 1;
     }
   }
+  console.log(`[disconnectNoteUser] note ${noteId}, user ${userId}: closed ${closed} connection(s)`);
 }
 
 export default hocuspocus;
